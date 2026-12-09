@@ -37,6 +37,24 @@ export default async function Adoption(){
   db.counsellor.findMany({select:{id:true,name:true}}),
   db.auditCycle.findMany({select:{id:true,name:true}}),
  ]);
+ const defectEvents=defects.length?await db.defectEvent.findMany({where:{defectId:{in:defects.map(d=>d.id)}},orderBy:[{auditDate:'asc'},{createdAt:'asc'},{revision:'asc'}]}):[];
+ const eventAuditIds=[...new Set([...defectEvents.map(event=>event.auditId),...defects.flatMap(defect=>[defect.firstAuditId,defect.latestAuditId])])];
+ const eventAudits=eventAuditIds.length?await db.audit.findMany({where:{id:{in:eventAuditIds}},select:{id:true,stage:true}}):[];
+ const stageByAudit=new Map(eventAudits.map(audit=>[audit.id,audit.stage]));
+ const journeyByDefect=new Map<string,{stages:Set<string>;journey:string[];firstStage:string|null;latestStage:string|null}>();
+ for(const event of defectEvents){
+  const stage=stageByAudit.get(event.auditId)??'Unknown';
+  const history=journeyByDefect.get(event.defectId)??{stages:new Set<string>(),journey:[],firstStage:null,latestStage:null};
+  const type=event.eventType.toLowerCase().replace(/^./,letter=>letter.toUpperCase());
+  const step=`${stage} · ${type}`;
+  // A corrected audit can retain historical event revisions. Keep the journey readable
+  // while retaining distinct event types and their audit-stage order.
+  if(!history.journey.includes(step))history.journey.push(step);
+  if(stage!=='Unknown')history.stages.add(stage);
+  if(!history.firstStage&&event.eventType==='NEW'&&stage!=='Unknown')history.firstStage=stage;
+  if(stage!=='Unknown')history.latestStage=stage;
+  journeyByDefect.set(event.defectId,history);
+ }
  const counsellorNames=new Map(counsellors.map(x=>[x.id,x.name]));
  const cycleNames=new Map(cycles.map(x=>[x.id,x.name]));
  const mapping={...PROPOSED_ADOPTION_CHECKPOINTS,...(config?.value as Partial<Record<typeof metricKeys[number],string>>|undefined)};
@@ -60,7 +78,7 @@ export default async function Adoption(){
    {!metrics.length&&<p className="sub">Adoption metrics appear for enrolled counsellors as soon as their cycle is available.</p>}
    <p className="sub">Avg1 = (A1 + A2) / 2 · Avg2 = (A3 + A4) / 2 · Delta = Avg2 − Avg1. Summary values appear only when both component metrics are calculable.</p>
   </section>
-  <section className="panel" style={{marginTop:16}}><div className="panel-title">Current defect register</div><FilterableTable rows={defects.map(d=>({id:d.id,counsellor:d.counsellor.name,cycle:d.cycle.name,parameterId:d.parameterId,status:d.status,everRectified:d.everRectified?'Yes':'No',firstAuditId:d.firstAuditId,latestAuditId:d.latestAuditId}))} columns={[{key:'counsellor',label:'COUNSELLOR'},{key:'cycle',label:'CYCLE'},{key:'parameterId',label:'PARAMETER ID'},{key:'status',label:'CURRENT STATUS',type:'status'},{key:'everRectified',label:'EVER RECTIFIED'},{key:'firstAuditId',label:'FIRST AUDIT'},{key:'latestAuditId',label:'LATEST AUDIT'}]} searchKeys={['counsellor','cycle','parameterId','status']} filters={[{key:'cycle',label:'cycle',options:[...new Set(defects.map(d=>d.cycle.name))].sort()},{key:'status',label:'status',options:[...new Set(defects.map(d=>d.status))].sort()}]} pageSize={10} emptyTitle="No defects identified" emptyText="The current register will appear as audits identify defects."/></section>
+  <section className="panel" style={{marginTop:16}}><div className="panel-title">Current defect register</div><p className="panel-sub">Each defect shows the stage where it was first identified and its recorded journey through later audits. Filter by counsellor, cycle, or stage to follow one person’s defects across the cycle.</p><FilterableTable rows={defects.map(d=>{const history=journeyByDefect.get(d.id);return{id:d.id,counsellor:d.counsellor.name,cycle:d.cycle.name,parameterId:d.parameterId,identifiedAt:history?.firstStage??stageByAudit.get(d.firstAuditId)??'—',status:d.status,everRectified:d.everRectified?'Yes':'No',stages:[...(history?.stages??[])].join('|'),journey:history?.journey.join(' → ')||'Stage event history unavailable',latestStage:history?.latestStage??stageByAudit.get(d.latestAuditId)??'—'};})} columns={[{key:'counsellor',label:'COUNSELLOR'},{key:'cycle',label:'CYCLE'},{key:'parameterId',label:'PARAMETER ID'},{key:'identifiedAt',label:'FIRST IDENTIFIED'},{key:'status',label:'CURRENT STATUS',type:'status'},{key:'journey',label:'STAGE JOURNEY',sortable:false},{key:'latestStage',label:'LATEST EVENT STAGE'},{key:'everRectified',label:'EVER RECTIFIED'}]} searchKeys={['counsellor','cycle','parameterId','identifiedAt','status','journey']} filters={[{key:'counsellor',label:'counsellor',options:[...new Set(defects.map(d=>d.counsellor.name))].sort()},{key:'cycle',label:'cycle',options:[...new Set(defects.map(d=>d.cycle.name))].sort()},{key:'stages',label:'stage',options:[...STAGES],match:'token'},{key:'status',label:'status',options:[...new Set(defects.map(d=>d.status))].sort()}]} pageSize={10} emptyTitle="No defects identified" emptyText="The current register will appear as audits identify defects."/></section>
   <section className="panel" style={{marginTop:16}}><div className="panel-title">Historical audit checkpoints</div><FilterableTable rows={snapshots.map(s=>({id:s.id,date:s.createdAt.toISOString(),counsellor:s.counsellor.name,cycle:s.cycle.name,checkpoint:s.checkpoint,revision:s.revision,newDefects:s.newDefects,continuing:s.continuingDefects,rectified:s.rectifiedDefects,recurring:s.recurringDefects,uniqueTotal:s.denominator,adoption:s.percentage===null?'N/A':`${s.percentage}% (${s.numerator}/${s.denominator})`}))} columns={[{key:'date',label:'DATE SAVED',type:'date'},{key:'counsellor',label:'COUNSELLOR'},{key:'cycle',label:'CYCLE'},{key:'checkpoint',label:'CHECKPOINT',type:'status'},{key:'revision',label:'REVISION',type:'number'},{key:'newDefects',label:'NEW',type:'number'},{key:'continuing',label:'CONTINUING',type:'number'},{key:'rectified',label:'RECTIFIED',type:'number'},{key:'recurring',label:'RECURRING',type:'number'},{key:'uniqueTotal',label:'UNIQUE TOTAL',type:'number'},{key:'adoption',label:'CUMULATIVE ADOPTION'}]} searchKeys={['counsellor','cycle','checkpoint']} filters={[{key:'checkpoint',label:'checkpoint',options:['T1','Q1','Q2','T2','Q3','Q4']},{key:'cycle',label:'cycle',options:[...new Set(snapshots.map(s=>s.cycle.name))].sort()}]} dateKey="date" pageSize={10} emptyTitle="No checkpoint history" emptyText="Historical snapshots appear as audits are processed."/></section>
  </div>;
 }

@@ -6,7 +6,7 @@ import { useMemo, useState } from 'react';
 export type GridValue = string | number | null;
 export type GridRow = Record<string, GridValue>;
 export type GridColumn = { key: string; label: string; type?: 'text' | 'date' | 'status' | 'percent' | 'number'; sortable?: boolean };
-export type GridFilter = { key: string; label: string; options: string[] };
+export type GridFilter = { key: string; label: string; options: string[]; match?: 'equals' | 'token' };
 
 export default function FilterableTable({
   rows, columns, searchKeys, filters = [], dateKey, rowHrefKey = 'href', pageSize = 10,
@@ -26,7 +26,13 @@ export default function FilterableTable({
     const needle = query.trim().toLowerCase();
     const matches = rows.filter(row => {
       if (needle && !searchKeys.some(key => String(row[key] ?? '').toLowerCase().includes(needle))) return false;
-      if (filters.some(filter => selected[filter.key] && String(row[filter.key] ?? '') !== selected[filter.key])) return false;
+      if (filters.some(filter => {
+        if (!selected[filter.key]) return false;
+        const value = String(row[filter.key] ?? '');
+        return filter.match === 'token'
+          ? !value.split('|').includes(selected[filter.key])
+          : value !== selected[filter.key];
+      })) return false;
       if (dateKey && row[dateKey]) {
         const value = String(row[dateKey]).slice(0, 10);
         if (from && value < from) return false;
