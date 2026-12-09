@@ -401,6 +401,8 @@ model GoogleSheetsSyncState {
   cursorRow         Int      @default(0)
   lastReconciledAt  DateTime?
   leaseToken        String?
+  leaseOwner        String?
+  leaseAcquiredAt   DateTime?
   leaseExpiresAt    DateTime?
   updatedAt         DateTime @updatedAt
 }

@@ -228,31 +228,81 @@ export async function applySourceCorrection(id: string, runId: string): Promise<
 export async function synchronizeGoogleSheet(trigger: 'MANUAL' | 'SCHEDULED' = 'MANUAL') {
   const run = await db.syncRun.create({ data: { status: 'RUNNING' } });
   const leaseToken = randomUUID();
+  const lockOwner = `${trigger.toLowerCase()}:${run.id}`;
+  const configuredLeaseMinutes = Number(process.env.GOOGLE_SYNC_LOCK_LEASE_MINUTES ?? 5);
+  const leaseMinutes = Number.isFinite(configuredLeaseMinutes) ? Math.max(2, Math.min(15, configuredLeaseMinutes)) : 5;
   let leaseAcquired = false;
+  let leaseAcquiredAt: Date | null = null;
+  let leaseExpiresAt: Date | null = null;
+  let releaseReason = 'exception_or_early_exit';
+  let heartbeat: ReturnType<typeof setInterval> | undefined;
   try {
     await db.syncError.create({ data: { syncRunId: run.id, message: `Sync triggered by ${trigger.toLowerCase()} invocation.` } });
     const config = googleSheetsConfiguration();
     const sheetName = config.range.includes('!') ? config.range.slice(0, config.range.indexOf('!')).replace(/^'/, '').replace(/'$/, '') : config.range;
-    const lease = await db.$queryRaw<Array<{ id: string }>>`
-      INSERT INTO "GoogleSheetsSyncState" ("id", "spreadsheetId", "sheetName", "cursorRow", "updatedAt", "leaseToken", "leaseExpiresAt")
-      VALUES ('GOOGLE_SHEETS_MAIN', ${config.spreadsheetId}, ${sheetName}, 0, NOW(), ${leaseToken}, NOW() + INTERVAL '30 minutes')
+    const lease = await db.$queryRaw<Array<{ id: string; leaseAcquiredAt: Date; leaseExpiresAt: Date }>>`
+      INSERT INTO "GoogleSheetsSyncState" ("id", "spreadsheetId", "sheetName", "cursorRow", "updatedAt", "leaseToken", "leaseOwner", "leaseAcquiredAt", "leaseExpiresAt")
+      VALUES ('GOOGLE_SHEETS_MAIN', ${config.spreadsheetId}, ${sheetName}, 0, NOW(), ${leaseToken}, ${lockOwner}, NOW(), NOW() + (${leaseMinutes} * INTERVAL '1 minute'))
       ON CONFLICT ("id") DO UPDATE SET
         "cursorRow" = CASE WHEN "GoogleSheetsSyncState"."spreadsheetId" <> EXCLUDED."spreadsheetId" OR "GoogleSheetsSyncState"."sheetName" <> EXCLUDED."sheetName" THEN 0 ELSE "GoogleSheetsSyncState"."cursorRow" END,
         "lastReconciledAt" = CASE WHEN "GoogleSheetsSyncState"."spreadsheetId" <> EXCLUDED."spreadsheetId" OR "GoogleSheetsSyncState"."sheetName" <> EXCLUDED."sheetName" THEN NULL ELSE "GoogleSheetsSyncState"."lastReconciledAt" END,
         "spreadsheetId" = EXCLUDED."spreadsheetId", "sheetName" = EXCLUDED."sheetName",
-        "updatedAt" = NOW(), "leaseToken" = EXCLUDED."leaseToken", "leaseExpiresAt" = EXCLUDED."leaseExpiresAt"
-      WHERE "GoogleSheetsSyncState"."leaseExpiresAt" IS NULL OR "GoogleSheetsSyncState"."leaseExpiresAt" < NOW()
-      RETURNING "id"
+        "updatedAt" = NOW(), "leaseToken" = EXCLUDED."leaseToken", "leaseOwner" = EXCLUDED."leaseOwner",
+        "leaseAcquiredAt" = EXCLUDED."leaseAcquiredAt", "leaseExpiresAt" = EXCLUDED."leaseExpiresAt"
+      WHERE "GoogleSheetsSyncState"."leaseExpiresAt" IS NULL OR "GoogleSheetsSyncState"."leaseExpiresAt" <= NOW()
+      RETURNING "id", "leaseAcquiredAt", "leaseExpiresAt"
     `;
     if (!lease.length) {
       const message = 'This sync was skipped because another Google Sheets sync is still running.';
+      const [currentLock] = await db.$queryRaw<Array<{ leaseOwner: string | null; leaseAcquiredAt: Date | null; leaseExpiresAt: Date | null; cursorRow: number }>>`
+        SELECT "leaseOwner", "leaseAcquiredAt", "leaseExpiresAt", "cursorRow"
+        FROM "GoogleSheetsSyncState" WHERE "id" = 'GOOGLE_SHEETS_MAIN'
+      `;
+      const retryAfterSeconds = currentLock?.leaseExpiresAt
+        ? Math.max(1, Math.ceil((currentLock.leaseExpiresAt.getTime() - Date.now()) / 1000))
+        : 60;
+      console.warn('[google-sheets-sync] Lock busy; this run will retry on the next scheduled invocation.', {
+        runId: run.id, trigger, currentOwner: currentLock?.leaseOwner ?? 'legacy/unknown',
+        currentAcquiredAt: currentLock?.leaseAcquiredAt?.toISOString() ?? null,
+        currentExpiresAt: currentLock?.leaseExpiresAt?.toISOString() ?? null,
+        retryAfterSeconds,
+      });
       await db.$transaction([
         db.syncError.create({ data: { syncRunId: run.id, message } }),
         db.syncRun.update({ where: { id: run.id }, data: { status: 'PARTIAL', finishedAt: new Date(), errorMessage: message } }),
       ]);
-      return await db.syncRun.findUniqueOrThrow({ where: { id: run.id } });
+      const skippedRun = await db.syncRun.findUniqueOrThrow({ where: { id: run.id } });
+      return { ...skippedRun, cursorRow: currentLock?.cursorRow ?? 0, cursorAdvanced: false, willRetryOnNextSync: true, retryAfterSeconds };
     }
     leaseAcquired = true;
+    leaseAcquiredAt = lease[0].leaseAcquiredAt;
+    leaseExpiresAt = lease[0].leaseExpiresAt;
+    console.info('[google-sheets-sync] Lock acquired.', {
+      runId: run.id, trigger, owner: lockOwner,
+      acquiredAt: leaseAcquiredAt.toISOString(), expiresAt: leaseExpiresAt.toISOString(), leaseMinutes,
+    });
+    heartbeat = setInterval(() => {
+      void (async () => {
+        const renewed = await db.$queryRaw<Array<{ leaseExpiresAt: Date }>>`
+          UPDATE "GoogleSheetsSyncState"
+          SET "leaseExpiresAt" = NOW() + (${leaseMinutes} * INTERVAL '1 minute'), "updatedAt" = NOW()
+          WHERE "id" = 'GOOGLE_SHEETS_MAIN' AND "leaseToken" = ${leaseToken} AND "leaseExpiresAt" > NOW()
+          RETURNING "leaseExpiresAt"
+        `;
+        if (!renewed.length) {
+          console.error('[google-sheets-sync] Lease renewal found this run no longer owns the lock.', { runId: run.id, trigger, owner: lockOwner });
+          return;
+        }
+        leaseExpiresAt = renewed[0].leaseExpiresAt;
+      })().catch(error => {
+        console.error('[google-sheets-sync] Lease renewal failed; current lease will expire automatically if not renewed.', {
+          runId: run.id, trigger, owner: lockOwner,
+          expiresAt: leaseExpiresAt?.toISOString() ?? null,
+          message: error instanceof Error ? error.message : String(error),
+        });
+      });
+    }, 60_000);
+    heartbeat.unref?.();
     const [state] = await db.$queryRaw<Array<{ cursorRow: number; lastReconciledAt: Date | null }>>`SELECT "cursorRow", "lastReconciledAt" FROM "GoogleSheetsSyncState" WHERE "id" = 'GOOGLE_SHEETS_MAIN' AND "leaseToken" = ${leaseToken}`;
     const intervalMinutes = Number(process.env.GOOGLE_SYNC_RECONCILE_MINUTES ?? 60);
     const reconcileMinutes = Number.isFinite(intervalMinutes) ? Math.max(5, Math.min(24 * 60, intervalMinutes)) : 60;
@@ -336,8 +386,10 @@ export async function synchronizeGoogleSheet(trigger: 'MANUAL' | 'SCHEDULED' = '
       if (updatedState !== 1) throw new Error('The sync lease was lost before the cursor commit. The cursor was not advanced; the next run will reconcile these rows.');
       return tx.syncRun.update({ where: { id: run.id }, data: { status, finishedAt: new Date(), processedCount, reviewCount, failedCount, errorMessage } });
     });
+    releaseReason = failedCount ? 'completed_with_failed_submissions' : reviewCount ? 'completed_with_review_items' : 'completed_successfully';
     return { ...result, cursorRow: nextCursor, cursorAdvanced: nextCursor > priorCursor, willRetryOnNextSync: failedCount > 0 };
   } catch (error) {
+    releaseReason = 'exception';
     const classified = googleConfigurationFailure(error);
     const message = classified?.message ?? (error instanceof Error ? error.message : String(error));
     console.error('[google-sheets-sync] Run failed', {
@@ -353,8 +405,25 @@ export async function synchronizeGoogleSheet(trigger: 'MANUAL' | 'SCHEDULED' = '
     if (classified) throw classified;
     throw new Error(`Google Sheets sync failed: ${message}`);
   } finally {
+    if (heartbeat) clearInterval(heartbeat);
     if (leaseAcquired) {
-      await db.$executeRaw`UPDATE "GoogleSheetsSyncState" SET "leaseToken" = NULL, "leaseExpiresAt" = NULL, "updatedAt" = NOW() WHERE "id" = 'GOOGLE_SHEETS_MAIN' AND "leaseToken" = ${leaseToken}`;
+      try {
+        const released = await db.$executeRaw`UPDATE "GoogleSheetsSyncState" SET "leaseToken" = NULL, "leaseOwner" = NULL, "leaseAcquiredAt" = NULL, "leaseExpiresAt" = NULL, "updatedAt" = NOW() WHERE "id" = 'GOOGLE_SHEETS_MAIN' AND "leaseToken" = ${leaseToken}`;
+        console.info('[google-sheets-sync] Lock release attempted.', {
+          runId: run.id, trigger, owner: lockOwner,
+          acquiredAt: leaseAcquiredAt?.toISOString() ?? null,
+          lastExpiresAt: leaseExpiresAt?.toISOString() ?? null,
+          releaseReason, released: released === 1,
+        });
+      } catch (releaseError) {
+        console.error('[google-sheets-sync] Lock release failed; lease expiry will allow safe recovery.', {
+          runId: run.id, trigger, owner: lockOwner,
+          acquiredAt: leaseAcquiredAt?.toISOString() ?? null,
+          expiresAt: leaseExpiresAt?.toISOString() ?? null,
+          releaseReason,
+          message: releaseError instanceof Error ? releaseError.message : String(releaseError),
+        });
+      }
     }
   }
 }
